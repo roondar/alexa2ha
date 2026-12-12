@@ -149,10 +149,14 @@ def load_cookies_from_file(cookie_file_path: str | os.PathLike[str]) -> dict[str
         with Path(cookie_file_path).open("r", encoding="utf-8") as cookie_file:
             loaded = json.load(cookie_file)
     except PermissionError as err:
-        logger.error(
-            "Failed to load JSON cookies from %s: %s (running as uid=%d gid=%d)",
-            cookie_file_path, err, os.geteuid(), os.getegid(),
-        )
+        # geteuid/getegid are POSIX-only. A missing attribute must not hide this error.
+        if hasattr(os, "geteuid") and hasattr(os, "getegid"):
+            logger.error(
+                "Failed to load JSON cookies from %s: %s (running as uid=%d gid=%d)",
+                cookie_file_path, err, os.geteuid(), os.getegid(),
+            )
+        else:
+            logger.error("Failed to load JSON cookies from %s: %s", cookie_file_path, err)
         return None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
         logger.error("Failed to load JSON cookies from %s: %s", cookie_file_path, err)

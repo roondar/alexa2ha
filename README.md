@@ -96,7 +96,7 @@ mode: single
 ### `Failed to load JSON cookies ... [Errno 13] Permission denied`
 
 ```text
-ERROR - Failed to load JSON cookies from /cookie.cookies: [Errno 13] Permission denied: '/cookie.cookies'
+ERROR - Failed to load JSON cookies from /cookie.cookies: [Errno 13] Permission denied: '/cookie.cookies' (running as uid=... gid=...)
 ERROR - No cookies loaded
 ```
 
@@ -114,18 +114,34 @@ There are two options:
 - Run the container as root by setting `user: "0:0"` on the `scraper` service
   in `docker-compose.yml`. Root in the container can then read the cookie
   file. Keep the cookie mount read-only (`:ro`, as in the example), which is
-  the default in the example Compose file.
+  the default in the example Compose file. With rootless Docker or
+  userns-remap, `user: "0:0"` maps to an unprivileged host UID and still
+  cannot read the root-owned mode `0600` file; use the copy below instead.
+  Running as root also creates a root-owned state database in the data
+  volume. Before switching the service back to the `app` user, `chown` the
+  state directory and database to that user, or later writes fail.
 - Or keep the container unprivileged and copy the cookie file to a location
-  the `app` user can read. For example, a host cron job can refresh the copy
-  every few minutes:
+  the `app` user can read. The source file is root-owned and mode `0600`, so
+  the refresh has to run as root. Edit root's crontab with `sudo crontab -e`.
+  Find the container's `app` uid and gid first. With `user:` left commented
+  out, this runs as `app`:
 
   ```bash
-  install -m 0644 /srv/home-assistant/config/.storage/alexa_media.cookies /srv/alexa2ha/alexa_media.cookies
+  docker compose run --rm scraper id
+  ```
+
+  Install the copy as that user with mode `0600`, so other local users cannot
+  read the Amazon session cookies. Under rootless Docker or userns-remap, `id`
+  prints the uid inside the container; use the host uid and gid that map to
+  `app` instead. A root crontab line, with those ids filled in:
+
+  ```bash
+  */5 * * * * install -o <uid> -g <gid> -m 0600 /srv/home-assistant/config/.storage/alexa_media.cookies /srv/alexa2ha/alexa_media.cookies
   ```
 
   Mount the copy instead and point `ALEXA_COOKIES_PATH` (or `COOKIE_PATH`) at
-  it. The copy also contains the Amazon session cookies, so keep it out of
-  shared locations and remove it if you stop using it.
+  it. Keep the copy out of shared locations and remove it if you stop using
+  it.
 
 ## Local development
 

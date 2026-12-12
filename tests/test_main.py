@@ -31,6 +31,32 @@ def test_load_json_alexapy_cookies_and_reject_pickle(tmp_path: Path) -> None:
     assert main.load_cookies_from_file(pickle_path) is None
 
 
+def test_permission_error_logs_running_ids_and_returns_none(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cookie_path = tmp_path / "cookies.json"
+    cookie_path.write_text("{}", encoding="utf-8")
+    cookie_path.chmod(0)
+    with caplog.at_level(logging.ERROR):
+        assert main.load_cookies_from_file(cookie_path) is None
+    assert f"running as uid={main.os.geteuid()} gid={main.os.getegid()}" in caplog.text
+    assert "Permission denied" in caplog.text
+
+
+def test_permission_error_without_posix_ids_is_still_logged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    cookie_path = tmp_path / "cookies.json"
+    cookie_path.write_text("{}", encoding="utf-8")
+    cookie_path.chmod(0)
+    monkeypatch.delattr(main.os, "geteuid", raising=False)
+    monkeypatch.delattr(main.os, "getegid", raising=False)
+    with caplog.at_level(logging.ERROR):
+        assert main.load_cookies_from_file(cookie_path) is None
+    assert "Failed to load JSON cookies" in caplog.text
+    assert "Permission denied" in caplog.text
+
+
 def test_config_validation_defaults_and_missing(tmp_path: Path) -> None:
     cookies = write_cookies(tmp_path / "cookies.json")
     config = main.initialize_environment_variables({
