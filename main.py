@@ -148,6 +148,12 @@ def load_cookies_from_file(cookie_file_path: str | os.PathLike[str]) -> dict[str
     try:
         with Path(cookie_file_path).open("r", encoding="utf-8") as cookie_file:
             loaded = json.load(cookie_file)
+    except PermissionError as err:
+        logger.error(
+            "Failed to load JSON cookies from %s: %s (running as uid=%d gid=%d)",
+            cookie_file_path, err, os.geteuid(), os.getegid(),
+        )
+        return None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
         logger.error("Failed to load JSON cookies from %s: %s", cookie_file_path, err)
         return None

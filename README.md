@@ -91,6 +91,42 @@ action:
 mode: single
 ```
 
+## Troubleshooting
+
+### `Failed to load JSON cookies ... [Errno 13] Permission denied`
+
+```text
+ERROR - Failed to load JSON cookies from /cookie.cookies: [Errno 13] Permission denied: '/cookie.cookies'
+ERROR - No cookies loaded
+```
+
+The container then never completes a polling cycle, so the heartbeat file is
+not updated and the Docker healthcheck reports `unhealthy`.
+
+This happens when the cookie file is not readable by the user inside the
+container. The image runs as the unprivileged `app` user. Home Assistant
+normally runs as root and `alexa_media_player` writes its cookie file as
+root-owned with mode `0600`, so `app` cannot open it. Home Assistant also
+rewrites the file, so changing its permissions on the host does not stick.
+
+There are two options:
+
+- Run the container as root by setting `user: "0:0"` on the `scraper` service
+  in `docker-compose.yml`. Root in the container can then read the cookie
+  file. Keep the cookie mount read-only (`:ro`, as in the example), which is
+  the default in the example Compose file.
+- Or keep the container unprivileged and copy the cookie file to a location
+  the `app` user can read. For example, a host cron job can refresh the copy
+  every few minutes:
+
+  ```bash
+  install -m 0644 /srv/home-assistant/config/.storage/alexa_media.cookies /srv/alexa2ha/alexa_media.cookies
+  ```
+
+  Mount the copy instead and point `ALEXA_COOKIES_PATH` (or `COOKIE_PATH`) at
+  it. The copy also contains the Amazon session cookies, so keep it out of
+  shared locations and remove it if you stop using it.
+
 ## Local development
 
 ```bash

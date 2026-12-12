@@ -4,6 +4,10 @@ services:
     image: alexa2ha:local
     restart: unless-stopped
     container_name: alexa2ha
+    # Optional: uncomment if the cookie file is not readable by the image's
+    # non-root "app" user. Home Assistant typically runs as root and writes the
+    # alexa_media cookie file as root-owned with mode 0600.
+    # user: "0:0"
     env_file:
       - .env
     environment:
