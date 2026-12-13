@@ -24,7 +24,7 @@ Copy `.env.example` to `.env` and set at least:
 ```dotenv
 HA_WEBHOOK_URL=http://homeassistant.local:8123/api/webhook/your-webhook-id
 AMAZON_URL=https://www.amazon.fr
-COOKIE_PATH=/cookie.cookies
+COOKIE_PATH=/cookies/alexa_media.cookies
 ```
 
 The service validates URLs, the cookie file, logging, and all positive numeric
@@ -51,10 +51,14 @@ recent stable release, while a version tag such as `1.0.0` pins an exact
 release. The legacy `ghcr.io/roondar/alexa2ha:main` tag is no longer
 published and must not be used for new deployments.
 
-Set the host cookie path and start the service:
+Set the host cookie directory and start the service. Compose mounts that
+directory read-only at `/cookies` and sets `COOKIE_PATH` to
+`/cookies/alexa_media.cookies`, the file the process opens. The directory
+must contain the copy described in Troubleshooting, not Home Assistant's
+original cookie file.
 
 ```bash
-export ALEXA_COOKIES_PATH=/srv/home-assistant/config/.storage/alexa_media.cookies
+export ALEXA_COOKIES_DIR=/srv/alexa2ha/cookies
 docker compose up -d --build
 docker compose logs -f scraper
 ```
@@ -96,7 +100,7 @@ mode: single
 ### `Failed to load JSON cookies ... [Errno 13] Permission denied`
 
 ```text
-ERROR - Failed to load JSON cookies from /cookie.cookies: [Errno 13] Permission denied: '/cookie.cookies' (running as uid=... gid=...)
+ERROR - Failed to load JSON cookies from /cookies/alexa_media.cookies: [Errno 13] Permission denied: '/cookies/alexa_media.cookies' (running as uid=... gid=...)
 ERROR - No cookies loaded
 ```
 
@@ -109,39 +113,60 @@ normally runs as root and `alexa_media_player` writes its cookie file as
 root-owned with mode `0600`, so `app` cannot open it. Home Assistant also
 rewrites the file, so changing its permissions on the host does not stick.
 
-There are two options:
+Keep the container unprivileged. Copy the cookie file into its own directory
+and mount that directory read-only. Do not bind-mount the cookie file itself.
+A single-file bind mount pins the inode, so when Home Assistant replaces the
+file the container keeps reading the old one. A directory mount follows the
+replacement.
 
-- Run the container as root by setting `user: "0:0"` on the `scraper` service
-  in `docker-compose.yml`. Root in the container can then read the cookie
-  file. Keep the cookie mount read-only (`:ro`, as in the example), which is
-  the default in the example Compose file. With rootless Docker or
-  userns-remap, `user: "0:0"` maps to an unprivileged host UID and still
-  cannot read the root-owned mode `0600` file; use the copy below instead.
-  Running as root also creates a root-owned state database in the data
-  volume. Before switching the service back to the `app` user, `chown` the
-  state directory and database to that user, or later writes fail.
-- Or keep the container unprivileged and copy the cookie file to a location
-  the `app` user can read. The source file is root-owned and mode `0600`, so
-  the refresh has to run as root. Edit root's crontab with `sudo crontab -e`.
-  Find the container's `app` uid and gid first. With `user:` left commented
-  out, this runs as `app`:
+The source file is root-owned and mode `0600`, so the refresh has to run as
+root. Edit root's crontab with `sudo crontab -e`. Find the container's `app`
+uid and gid first. The image entrypoint is Python, so replace it:
 
-  ```bash
-  docker compose run --rm scraper id
-  ```
+```bash
+docker compose run --rm --entrypoint id scraper
+```
 
-  Install the copy as that user with mode `0600`, so other local users cannot
-  read the Amazon session cookies. Under rootless Docker or userns-remap, `id`
-  prints the uid inside the container; use the host uid and gid that map to
-  `app` instead. A root crontab line, with those ids filled in:
+`id` prints the uid and gid inside the container. Use those numbers when they
+are the same on the host. Under rootless Docker or userns-remap, use the host
+uid and gid that map to `app` instead.
 
-  ```bash
-  */5 * * * * install -o <uid> -g <gid> -m 0600 /srv/home-assistant/config/.storage/alexa_media.cookies /srv/alexa2ha/alexa_media.cookies
-  ```
+Write the copy into the destination directory, then rename it over the target.
+`install` creates a complete file, and `mv -f` in the same directory replaces
+the name atomically, so the container never reads a partial file. Mode `0600`
+keeps the Amazon session cookies unreadable by other local users:
 
-  Mount the copy instead and point `ALEXA_COOKIES_PATH` (or `COOKIE_PATH`) at
-  it. Keep the copy out of shared locations and remove it if you stop using
-  it.
+```bash
+mkdir -p /srv/alexa2ha/cookies
+install -o <uid> -g <gid> -m 0600 \
+  /srv/home-assistant/config/.storage/alexa_media.cookies \
+  /srv/alexa2ha/cookies/alexa_media.cookies.tmp
+mv -f /srv/alexa2ha/cookies/alexa_media.cookies.tmp \
+  /srv/alexa2ha/cookies/alexa_media.cookies
+```
+
+A root crontab line, with those ids filled in:
+
+```bash
+*/5 * * * * install -o <uid> -g <gid> -m 0600 /srv/home-assistant/config/.storage/alexa_media.cookies /srv/alexa2ha/cookies/alexa_media.cookies.tmp && mv -f /srv/alexa2ha/cookies/alexa_media.cookies.tmp /srv/alexa2ha/cookies/alexa_media.cookies
+```
+
+Mount the directory read-only and point `COOKIE_PATH` at the file inside it.
+The example Compose file uses `/srv/alexa2ha/cookies:/cookies:ro` and
+`COOKIE_PATH=/cookies/alexa_media.cookies`. Keep the copy out of shared
+locations and remove it if you stop using it.
+
+Running as root is a fallback. Set `user: "0:0"` on the `scraper` service in
+`docker-compose.yml`. Root in the container can then read a root-owned mode
+`0600` cookie file. With rootless Docker or userns-remap, `user: "0:0"` maps
+to an unprivileged host UID and still cannot read that file; use the copy
+above instead. This fallback needs a directory mount as well, because Home
+Assistant replaces the cookie file and a single-file bind mount would pin the
+old inode. Mount Home Assistant's `.storage` directory, or the copy directory,
+read-only and point `COOKIE_PATH` at the file inside it. Running as root also
+creates a root-owned state database in the data volume. Before switching the
+service back to the `app` user, `chown` the state directory and database to
+that user, or later writes fail.
 
 ## Local development
 
