@@ -4,16 +4,24 @@ services:
     image: alexa2ha:local
     restart: unless-stopped
     container_name: alexa2ha
+    # Fallback: uncomment to run as root. Prefer the copied directory mounted
+    # below; see the README. Running as root creates a root-owned state
+    # database in the data volume. `chown` that directory and database back to
+    # the app user before commenting this out again.
+    # user: "0:0"
     env_file:
       - .env
     environment:
-      COOKIE_PATH: /cookie.cookies
+      # Path the process opens. This file lives in the directory mounted below.
+      COOKIE_PATH: /cookies/alexa_media.cookies
       STATE_PATH: /data/state.sqlite3
       HEARTBEAT_PATH: /tmp/alexa2ha-heartbeat
     volumes:
       - alexa2ha-state:/data
-      # Set ALEXA_COOKIES_PATH in the host environment or replace this path.
-      - ${ALEXA_COOKIES_PATH:-/srv/home-assistant/config/.storage/alexa_media.cookies}:/cookie.cookies:ro
+      # Directory, not a single file: replacing the cookie file changes its
+      # inode, which a file bind mount would keep serving. Own the copy as the
+      # app user. Set ALEXA_COOKIES_DIR to override the host path.
+      - ${ALEXA_COOKIES_DIR:-/srv/alexa2ha/cookies}:/cookies:ro
 
 volumes:
   alexa2ha-state:

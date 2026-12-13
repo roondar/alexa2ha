@@ -24,7 +24,7 @@ Copy `.env.example` to `.env` and set at least:
 ```dotenv
 HA_WEBHOOK_URL=http://homeassistant.local:8123/api/webhook/your-webhook-id
 AMAZON_URL=https://www.amazon.fr
-COOKIE_PATH=/cookie.cookies
+COOKIE_PATH=/cookies/alexa_media.cookies
 ```
 
 The service validates URLs, the cookie file, logging, and all positive numeric
@@ -51,10 +51,14 @@ recent stable release, while a version tag such as `1.0.0` pins an exact
 release. The legacy `ghcr.io/roondar/alexa2ha:main` tag is no longer
 published and must not be used for new deployments.
 
-Set the host cookie path and start the service:
+Before starting the service, create the dedicated host cookie directory and
+perform the initial cookie copy using the steps in Troubleshooting below.
+Compose mounts that directory read-only at `/cookies` and sets `COOKIE_PATH`
+to `/cookies/alexa_media.cookies`. Do not mount Home Assistant's original
+`.storage` directory.
 
 ```bash
-export ALEXA_COOKIES_PATH=/srv/home-assistant/config/.storage/alexa_media.cookies
+export ALEXA_COOKIES_DIR=/srv/alexa2ha/cookies
 docker compose up -d --build
 docker compose logs -f scraper
 ```
@@ -64,6 +68,25 @@ unprivileged user. It does not mount the source tree into the production
 container. Older deployments that bind-mount the repository (for example
 `.:/usr/src/app`) should remove that mount, otherwise an old local
 `main.py` can override code from a newly pulled image.
+
+### Migrating an existing deployment
+
+The example Compose configuration has changed from a single-file bind mount
+to a directory bind mount. Existing custom Compose files are not changed by
+an image upgrade, but users adopting the new example must migrate before
+recreating the container:
+
+1. Create the dedicated cookie directory and configure the refresh script
+   below. Run it once successfully before starting the new container.
+2. Replace `ALEXA_COOKIES_PATH` with `ALEXA_COOKIES_DIR` in the host or Compose
+   `.env` configuration. Replace the old `/cookie.cookies` bind mount with
+   the dedicated directory mounted at `/cookies:ro`.
+3. Set `COOKIE_PATH=/cookies/alexa_media.cookies` in any custom configuration
+   or environment override. In the example Compose file, `environment` takes
+   precedence over `env_file`.
+4. Keep the existing SQLite state volume and recreate only the service with
+   `docker compose up -d --build`. Check its logs and health before removing
+   obsolete cookie-copy jobs or files. Do not delete the state volume.
 
 To verify which image a running container was created from, run:
 
@@ -90,6 +113,121 @@ action:
       item: "{{ trigger.json.name }}"
 mode: single
 ```
+
+## Troubleshooting
+
+### `Failed to load JSON cookies ... [Errno 13] Permission denied`
+
+```text
+ERROR - Failed to load JSON cookies from /cookies/alexa_media.cookies: [Errno 13] Permission denied: '/cookies/alexa_media.cookies' (running as uid=... gid=...)
+ERROR - No cookies loaded
+```
+
+The container then never completes a polling cycle, so the heartbeat file is
+not updated and the Docker healthcheck reports `unhealthy`.
+
+This happens when the cookie file is not readable by the user inside the
+container. The image runs as the unprivileged `app` user. Home Assistant
+normally runs as root and `alexa_media_player` writes its cookie file as
+root-owned with mode `0600`, so `app` cannot open it. Home Assistant also
+rewrites the file, so changing its permissions on the host does not stick.
+
+Keep the container unprivileged. Copy the cookie file into its own directory
+and mount that directory read-only. Do not bind-mount the cookie file itself.
+A single-file bind mount pins the inode, so when Home Assistant replaces the
+file the container keeps reading the old one. A directory mount follows the
+replacement.
+
+The source file in this setup is root-owned and mode `0600`, so the refresh
+must run as root on the host. Create a dedicated directory before using
+Compose. Ensure that `/srv/alexa2ha` and its parent directories are trusted,
+root-controlled, not symlinks, and not writable by unprivileged users:
+
+```bash
+sudo install -d -o root -g root -m 0755 /srv/alexa2ha/cookies
+```
+
+The directory is root-owned and writable only by root. Its mode allows
+container users to traverse it, including mapped users under rootless Docker;
+only the file owner (and privileged host processes) can read the cookie
+contents because the file uses `0600`. Do not store other secrets here.
+
+Find the container's `app` UID and GID with `user:` left commented out. The
+image entrypoint is Python, so replace it:
+
+```bash
+docker compose run --rm --build --entrypoint id scraper
+```
+
+`id` prints the UID and GID inside the container. Use those numbers when they
+are the same on the host. Under rootless Docker or userns-remap, use the host
+UID and GID that map to `app` instead.
+
+Create `/usr/local/sbin/alexa2ha-refresh-cookies` on the host with the
+following contents. Replace the source path with your actual cookie filename
+(which may include your Amazon email address), and replace both ID placeholders
+with the numeric host IDs identified above. The script and its parent directory
+must be root-controlled and not writable by unprivileged users.
+
+```sh
+#!/bin/sh
+set -eu
+umask 077
+
+source_file='/srv/home-assistant/config/.storage/alexa_media.cookies'
+cookie_dir='/srv/alexa2ha/cookies'
+app_uid='REPLACE_WITH_HOST_UID'
+app_gid='REPLACE_WITH_HOST_GID'
+
+tmp_file=$(mktemp "$cookie_dir/.alexa_media.cookies.XXXXXXXX")
+trap 'rm -f -- "$tmp_file"' EXIT
+trap 'exit 1' HUP INT TERM
+
+install -o "$app_uid" -g "$app_gid" -m 0600 -- "$source_file" "$tmp_file"
+mv -fT -- "$tmp_file" "$cookie_dir/alexa_media.cookies"
+```
+
+The temporary file has a unique name and is created privately inside the
+trusted directory. The rename publishes the completed copy atomically; a failed
+copy leaves the previous destination in place. This assumes Home Assistant
+publishes a complete source file; a destination-side atomic rename cannot
+repair an incomplete source file.
+
+Secure the script and run the initial copy before starting the container:
+
+```bash
+sudo chown root:root /usr/local/sbin/alexa2ha-refresh-cookies
+sudo chmod 0700 /usr/local/sbin/alexa2ha-refresh-cookies
+sudo /usr/local/sbin/alexa2ha-refresh-cookies
+```
+
+Then edit root's crontab with `sudo crontab -e` and add:
+
+```cron
+*/5 * * * * /usr/local/sbin/alexa2ha-refresh-cookies
+```
+
+Check that the job succeeds after cookie updates. Mount only the dedicated
+directory read-only and point `COOKIE_PATH` at the file inside it. The example
+Compose file uses `/srv/alexa2ha/cookies:/cookies:ro` and
+`COOKIE_PATH=/cookies/alexa_media.cookies`. Keep the copy out of shared
+locations and remove it and the refresh job if you stop using the service.
+
+Running as root is a last-resort fallback on rootful Docker without user
+namespace remapping. Set `user: "0:0"` on the `scraper` service if absolutely
+necessary. Keep the dedicated cookie directory mounted read-only and continue
+refreshing the copy (use host UID/GID 0 for the copy if necessary). Do not
+mount the entire Home Assistant `.storage` directory: it may contain other
+credentials and sensitive configuration that the service does not need.
+With rootless Docker or userns-remap, container root maps to an unprivileged
+host UID and cannot necessarily read a root-owned `0600` file.
+Prefer fixing the mapped ownership of the copy instead.
+
+Running as root can also create a root-owned state database and SQLite sidecar
+files in the data volume. Before switching back to `app`, stop the service and
+restore ownership of the state directory and its contents to that user,
+including any SQLite sidecar files. Restore the cookie copy ownership and
+refresh script IDs as well. Do not remove the state database.
 
 ## Local development
 
